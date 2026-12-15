@@ -1,0 +1,116 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # tor-android 0.4.9.x richiede compileSdk 37: usiamo una 0.4.8.x
+      TOR_ANDROID_VERSION: "0.4.8.17.2"
+      # Il codice è scritto per le API di GeckoView 128: prendiamo la 128.x più recente
+      GECKO_MAJOR: "128"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Estrae lo zip caricato nel repo e trova la cartella del progetto
+      - name: Estrai lo zip
+        run: |
+          ZIP="$(ls *.zip | head -n1)"
+          echo "Uso: $ZIP"
+          unzip -q "$ZIP" -d _src
+          SETTINGS="$(find _src -name settings.gradle.kts | head -n1)"
+          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+
+      - name: Imposta la versione di tor-android
+        run: |
+          F="$PROJECT_DIR/app/build.gradle.kts"
+          sed -i "s#info.guardianproject:tor-android:[0-9.]*#info.guardianproject:tor-android:${TOR_ANDROID_VERSION}#" "$F"
+          grep "tor-android" "$F"
+
+      # Legge le versioni disponibili dal repository Mozilla e sceglie la 128.x più recente
+      - name: Imposta la versione di GeckoView
+        run: |
+          curl -fsSL --retry 3 https://maven.mozilla.org/maven2/org/mozilla/geckoview/geckoview-arm64-v8a/maven-metadata.xml -o gecko-meta.xml
+          VER="$(grep -oE "<version>${GECKO_MAJOR}\.[^<]+" gecko-meta.xml | sed 's/<version>//' | sort -V | tail -n1)"
+          if [ -z "$VER" ]; then
+            echo "Nessuna versione ${GECKO_MAJOR}.x trovata. Ultime disponibili:"
+            grep -oE '<version>[^<]+' gecko-meta.xml | sed 's/<version>//' | tail -n 40
+            exit 1
+          fi
+          echo "GeckoView scelto: $VER"
+          sed -i "s#^geckoVersion=.*#geckoVersion=${VER}#" "$PROJECT_DIR/gradle.properties"
+          grep geckoVersion "$PROJECT_DIR/gradle.properties"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Serve per compilare LiveGrid (npm ci && npm run build) dentro Gradle
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Nello zip manca il gradle wrapper, quindi installiamo Gradle qui
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # Maven Central limita le richieste dai runner GitHub (errore 429):
+      # usiamo il mirror di Google come primo repository
+      - name: Mirror Maven Central
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/mirror.gradle << 'EOG'
+          beforeSettings { settings ->
+            def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+            settings.pluginManagement.repositories { maven { url mirror } }
+            settings.dependencyResolutionManagement.repositories { maven { url mirror } }
+          }
+          EOG
+
+      # Fino a 3 tentativi per gli errori di rete; se il codice non compila non riprova
+      - name: Compila APK debug
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          for i in 1 2 3; do
+            gradle assembleDebug --stacktrace --console=plain 2>&1 | tee build.log && exit 0
+            if grep -qE '^e: ' build.log; then
+              echo "Errori di compilazione: niente nuovi tentativi"
+              exit 1
+            fi
+            echo "Tentativo $i fallito, riprovo tra 30 secondi"
+            sleep 30
+          done
+          exit 1
+
+      # Se la build fallisce, mette gli errori Kotlin nel riepilogo dell'esecuzione
+      - name: Riepilogo errori
+        if: failure()
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          {
+            echo '## Errori di compilazione'
+            echo '```'
+            grep -E '^e: ' build.log | sed "s#file://$PWD/##" | head -n 60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: ${{ env.PROJECT_DIR }}/build.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AlohaV2-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          
